@@ -37,7 +37,7 @@ var textLeading = 0;
 var generatedLayers = [];
 var styleLayerMap = [];
 var scriptName = "Foxtitles";
-var scriptVer = "0.1.3";
+var scriptVer = "0.1.4";
 var SettingsSectionName = scriptName;
 // Handoff JSON is written by the app after processing. Prefer the new name, fallback to old.
 var handoffPath = Folder.myDocuments.fsName + "/Foxtitles/last_output.json";
@@ -47,6 +47,7 @@ var sourceLayerMap = [];
 var manualSourcePath = "";
 var closeAfterProcess = false;
 var GENERATED_COMMENT = "FoxtitlesGenerated";
+var lastCliResult = null;
 
 // CLI defaults (saved in AE settings).
 var cliModelDefault = "mlx-community/parakeet-tdt-0.6b-v3";
@@ -57,23 +58,256 @@ var FIT_MARGIN_Y = 80;
 var FIT_MIN_FONT_SIZE = 10;
 var FIT_PREFERRED_MAX_LINES = 2;
 var FIT_HARD_MAX_LINES = 6;
+var fitMeasurementAvailable = false;
+var debugLogLines = [];
+var debugLogMaxLines = 800;
+var debugLogBox = null;
+var SCRIPT_BUILD_MARKER = "COMPAT-H2";
+var processBusy = false;
+
+function pad2(n) {
+  return (n < 10 ? "0" : "") + n;
+}
+
+function logTimestamp() {
+  var d = new Date();
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+    pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+}
+
+function shortText(str, maxLen) {
+  var s = String(str || "");
+  if (s.length <= maxLen) return s;
+  return s.substring(0, maxLen) + "...";
+}
+
+function normalizeLogValue(v) {
+  if (v === null || v === undefined) return "";
+  try {
+    if (v.toString) {
+      return String(v.toString());
+    }
+  } catch (e0) {}
+  try {
+    return String(v);
+  } catch (e1) {
+    return "<unprintable>";
+  }
+}
+
+function appendDebugLog(line) {
+  var msg = "[" + logTimestamp() + "] " + normalizeLogValue(line);
+  debugLogLines.push(msg);
+  if (debugLogLines.length > debugLogMaxLines) {
+    debugLogLines.splice(0, debugLogLines.length - debugLogMaxLines);
+  }
+  if (debugLogBox) {
+    debugLogBox.text = debugLogLines.join("\n");
+    try { debugLogBox.active = false; } catch (e0) {}
+  }
+}
+
+function setDebugLogBox(ctrl) {
+  debugLogBox = ctrl;
+  if (debugLogBox) {
+    debugLogBox.text = debugLogLines.join("\n");
+  }
+}
+
+function clearDebugLog() {
+  debugLogLines = [];
+  if (debugLogBox) {
+    debugLogBox.text = "";
+  }
+}
+
+function describeError(err) {
+  var parts = [];
+  try { parts.push(normalizeLogValue(err)); } catch (e0) {}
+  try { if (err && err.line !== undefined) parts.push("line=" + err.line); } catch (e1) {}
+  try { if (err && err.fileName) parts.push("file=" + err.fileName); } catch (e2) {}
+  try { if (err && err.source) parts.push("source=" + shortText(err.source, 240)); } catch (e3) {}
+  try { if (err && err.stack) parts.push("stack=" + shortText(err.stack, 2400)); } catch (e4) {}
+  return parts.join(" | ");
+}
+
+function saveDebugLogToFile() {
+  var base = Folder(Folder.myDocuments.fsName + "/Foxtitles/Logs");
+  if (!base.exists) {
+    try { base.create(); } catch (e0) {}
+  }
+  if (!base.exists) {
+    alert("Unable to create log directory:\n" + base.fsName);
+    return null;
+  }
+  var d = new Date();
+  var stamp = d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + "_" +
+    pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());
+  var f = File(base.fsName + "/foxtitles_ae_log_" + stamp + ".txt");
+  if (!f.open("w")) {
+    alert("Unable to write log file:\n" + f.fsName);
+    return null;
+  }
+  f.encoding = "UTF-8";
+  f.write(debugLogLines.join("\n"));
+  f.close();
+  return f;
+}
 
 function alertError(context, err) {
   var msg = "";
   try {
-    msg = (err && err.toString) ? err.toString() : String(err);
+    msg = describeError(err);
   } catch (e) {
     msg = "Unknown error";
   }
+  appendDebugLog("ERROR[" + context + "] " + msg);
   alert("Foxtitles error (" + context + "):\n" + msg);
 }
 
 function safeCall(context, fn) {
+  appendDebugLog("Action start: " + context);
   try {
-    return fn();
+    var out = fn();
+    appendDebugLog("Action done: " + context);
+    return out;
   } catch (err) {
+    appendDebugLog("Action failed: " + context + " -> " + describeError(err));
     alertError(context, err);
     return null;
+  }
+}
+
+function setEnabledSafe(ctrl, enabled) {
+  if (!ctrl) return;
+  try { ctrl.enabled = enabled; } catch (e0) {}
+}
+
+function refreshUiNow() {
+  try {
+    if (w && w.layout) {
+      w.layout.layout(true);
+    }
+  } catch (e0) {}
+  try {
+    if (w && w.update) {
+      w.update();
+    }
+  } catch (e1) {}
+}
+
+function setProcessStatus(text) {
+  try {
+    if (w && w.grpProcessRowRun && w.grpProcessRowRun.status) {
+      w.grpProcessRowRun.status.text = String(text || "");
+    }
+  } catch (e0) {}
+}
+
+function setProcessBusyState(busy, statusText) {
+  processBusy = !!busy;
+  var enabled = !processBusy;
+  var status = statusText || (processBusy ? "Working..." : "Ready");
+
+  setProcessStatus(status);
+
+  try {
+    if (w && w.grpProcessRowRun && w.grpProcessRowRun.butProcess) {
+      w.grpProcessRowRun.butProcess.text = processBusy ? "Processing..." : "Process";
+      w.grpProcessRowRun.butProcess.enabled = enabled;
+    }
+  } catch (e0) {}
+
+  // Keep Log enabled so designers can inspect progress while processing.
+  setEnabledSafe(dropSource, enabled);
+  setEnabledSafe(w && w.grpProcessRowSource ? w.grpProcessRowSource.butSourceRefresh : null, enabled);
+  setEnabledSafe(w && w.grpProcessRowSource ? w.grpProcessRowSource.butChooseFile : null, enabled);
+  setEnabledSafe(w && w.grpProcessRowSource ? w.grpProcessRowSource.butClearFile : null, enabled);
+  setEnabledSafe(w && w.grpProcessRowLauncher ? w.grpProcessRowLauncher.butChooseLauncher : null, enabled);
+  setEnabledSafe(w && w.grpProcessRowRun ? w.grpProcessRowRun.butAdvanced : null, enabled);
+  setEnabledSafe(checkCloseAfter, enabled);
+  setEnabledSafe(dropInsertSimple, enabled);
+  setEnabledSafe(dropFitSimple, enabled);
+  setEnabledSafe(dropStyle, enabled);
+  setEnabledSafe(w && w.grpStyle ? w.grpStyle.butRefresh : null, enabled);
+
+  // Advanced controls
+  setEnabledSafe(editCliModel, enabled);
+  setEnabledSafe(checkCliFp32, enabled);
+  setEnabledSafe(dropCliDecoding, enabled);
+  setEnabledSafe(editCliBeamSize, enabled);
+  setEnabledSafe(editCliLengthPenalty, enabled);
+  setEnabledSafe(editCliPatience, enabled);
+  setEnabledSafe(editCliDurationReward, enabled);
+  setEnabledSafe(editCliChunkDuration, enabled);
+  setEnabledSafe(editCliOverlapDuration, enabled);
+  setEnabledSafe(editCliMaxWords, enabled);
+  setEnabledSafe(editCliSilenceGap, enabled);
+  setEnabledSafe(editCliMaxDuration, enabled);
+  setEnabledSafe(checkCliLocalAttn, enabled);
+  setEnabledSafe(editCliLocalAttnCtx, enabled);
+
+  try {
+    if (w && (w instanceof Window)) {
+      w.text = processBusy ? ("🦊 Foxtitles v" + scriptVer + " - Working...") : ("🦊 Foxtitles v" + scriptVer);
+    }
+  } catch (e1) {}
+  try { app.setSDKEventMessage("Foxtitles: " + status); } catch (e2) {}
+
+  refreshUiNow();
+}
+
+function runProcessWithBusy() {
+  if (processBusy) {
+    appendDebugLog("Process ignored: already running.");
+    return false;
+  }
+  var ok = false;
+  setProcessBusyState(true, "Preparing...");
+  try {
+    ok = !!processAndInsert();
+    return ok;
+  } finally {
+    setProcessBusyState(false, ok ? "Done" : "Error (see log)");
+  }
+}
+
+function collapseControl(ctrl) {
+  if (!ctrl) return;
+  try {
+    if (!ctrl.__foxtitlesLayout) {
+      ctrl.__foxtitlesLayout = {
+        max: ctrl.maximumSize,
+        min: ctrl.minimumSize,
+        pref: ctrl.preferredSize,
+        size: ctrl.size
+      };
+    }
+  } catch (e00) {}
+  try { ctrl.visible = false; } catch (e0) {}
+  try { ctrl.maximumSize = [0, 0]; } catch (e1) {}
+  try { ctrl.minimumSize = [0, 0]; } catch (e2) {}
+  try { ctrl.preferredSize = [0, 0]; } catch (e3) {}
+  try { ctrl.size = [0, 0]; } catch (e4) {}
+}
+
+function setControlVisible(ctrl, show) {
+  if (!ctrl) return;
+  if (show) {
+    try { ctrl.visible = true; } catch (e0) {}
+    try {
+      if (ctrl.__foxtitlesLayout) {
+        ctrl.maximumSize = ctrl.__foxtitlesLayout.max;
+        ctrl.minimumSize = ctrl.__foxtitlesLayout.min;
+        ctrl.preferredSize = ctrl.__foxtitlesLayout.pref;
+        ctrl.size = ctrl.__foxtitlesLayout.size;
+      } else {
+        ctrl.maximumSize = [10000, 10000];
+        ctrl.minimumSize = [0, 0];
+      }
+    } catch (e1) {}
+  } else {
+    collapseControl(ctrl);
   }
 }
 
@@ -275,14 +509,28 @@ function autoDetectLauncherPath() {
   }
 }
 
-var w = (this instanceof Panel) ? this : new Window('palette {text: "🦊 ' + scriptName + ' v' + scriptVer + '", alignChildren: "fill"}');
+var w = (this instanceof Panel) ? this : new Window('palette {text: "🦊 Foxtitles v' + scriptVer + '", alignChildren: "fill"}');
+  w.orientation = "column";
+  w.alignChildren = ["fill", "top"];
+  w.spacing = 8;
+  w.margins = 10;
+  w.grpBrand = w.add("group");
+    w.grpBrand.orientation = "row";
+    w.grpBrand.alignment = ["fill", "top"];
+    w.grpBrand.add("statictext", undefined, "🦊 Foxtitles");
   w.grpProcess = w.add("panel", undefined, "Process");
     w.grpProcess.orientation = "column";
+    w.grpProcess.alignment = ["fill", "top"];
     w.grpProcess.alignChildren = "fill";
+    w.grpProcess.spacing = 8;
+    w.grpProcess.margins = 10;
     w.grpProcessRowSource = w.grpProcess.add("group");
       w.grpProcessRowSource.orientation = "row";
+      w.grpProcessRowSource.alignment = ["fill", "top"];
+      w.grpProcessRowSource.alignChildren = ["left", "center"];
       w.grpProcessRowSource.add("statictext", undefined, "Source");
       var dropSource = w.grpProcessRowSource.add("dropdownlist", undefined, []);
+      dropSource.alignment = ["fill", "center"];
       dropSource.helpTip = "Pick the audio/video source for transcription. Use a layer from the current comp, or choose a file from disk.";
       w.grpProcessRowSource.butSourceRefresh = w.grpProcessRowSource.add("button", undefined, "Refresh");
       w.grpProcessRowSource.butSourceRefresh.helpTip = "Re-scan the current comp and refresh the Source list.";
@@ -290,25 +538,10 @@ var w = (this instanceof Panel) ? this : new Window('palette {text: "🦊 ' + sc
       w.grpProcessRowSource.butChooseFile.helpTip = "Use a file from disk instead of a comp layer (audio or video).";
       w.grpProcessRowSource.butClearFile = w.grpProcessRowSource.add("button", undefined, "Clear file");
       w.grpProcessRowSource.butClearFile.helpTip = "Clear the manually chosen file and go back to comp layers.";
-    w.grpProcessRowLauncher = w.grpProcess.add("group");
-      w.grpProcessRowLauncher.orientation = "row";
-      w.grpProcessRowLauncher.add("statictext", undefined, "Foxtitles app");
-      w.grpProcessRowLauncher.butChooseLauncher = w.grpProcessRowLauncher.add("button", undefined, "Choose Foxtitles.app...");
-      w.grpProcessRowLauncher.butChooseLauncher.helpTip = "Pick Foxtitles.app (installed by INSTALL.command). Usually found at ~/Applications/Foxtitles.app.";
-      w.grpProcessRowLauncher.info = w.grpProcessRowLauncher.add("statictext", undefined, "");
-      w.grpProcessRowLauncher.info.characters = 30;
-    w.grpProcessRowRun = w.grpProcess.add("group");
-      w.grpProcessRowRun.orientation = "row";
-      w.grpProcessRowRun.butProcess = w.grpProcessRowRun.add("button", undefined, "Process");
-      w.grpProcessRowRun.butProcess.preferredSize = [220, 32];
-      w.grpProcessRowRun.butProcess.helpTip = "One-click workflow: transcribe the chosen source and insert subtitles into the active comp. Safe to press multiple times.";
-      var checkCloseAfter = w.grpProcessRowRun.add("checkbox", undefined, "Close after");
-      checkCloseAfter.helpTip = "Close the Foxtitles window/panel after a successful Process run.";
-      w.grpProcessRowRun.butAdvanced = w.grpProcessRowRun.add("button", undefined, "Advanced...");
-      w.grpProcessRowRun.butAdvanced.helpTip = "Show/hide advanced CLI settings (beam, chunking, sentence split, etc.).";
-
     w.grpProcessRowOptions = w.grpProcess.add("group");
       w.grpProcessRowOptions.orientation = "row";
+      w.grpProcessRowOptions.alignment = ["fill", "top"];
+      w.grpProcessRowOptions.alignChildren = ["left", "center"];
       w.grpProcessRowOptions.add("statictext", undefined, "Insert");
       var dropInsertSimple = w.grpProcessRowOptions.add("dropdownlist", undefined, ["Single layer", "Separate layers"]);
       dropInsertSimple.helpTip = "How subtitles are created in the comp: one layer with keyframes, or one layer per subtitle line.";
@@ -317,11 +550,50 @@ var w = (this instanceof Panel) ? this : new Window('palette {text: "🦊 ' + sc
       var dropFitSimple = w.grpProcessRowOptions.add("dropdownlist", undefined, ["No fit", "Wrap + shrink", "One word per line"]);
       dropFitSimple.helpTip = "Try to fit text inside the comp: keep as-is, wrap+shrink, or break into one word per line.";
       dropFitSimple.selection = 1;
+    w.grpProcessRowLauncher = w.grpProcess.add("group");
+      w.grpProcessRowLauncher.orientation = "row";
+      w.grpProcessRowLauncher.alignment = ["fill", "top"];
+      w.grpProcessRowLauncher.alignChildren = ["left", "center"];
+      w.grpProcessRowLauncher.add("statictext", undefined, "Foxtitles app");
+      w.grpProcessRowLauncher.butChooseLauncher = w.grpProcessRowLauncher.add("button", undefined, "Choose Foxtitles.app...");
+      w.grpProcessRowLauncher.butChooseLauncher.helpTip = "Pick Foxtitles.app (installed by INSTALL.command). Usually found at ~/Applications/Foxtitles.app.";
+      w.grpProcessRowLauncher.info = w.grpProcessRowLauncher.add("statictext", undefined, "");
+      w.grpProcessRowLauncher.info.alignment = ["fill", "center"];
+      w.grpProcessRowLauncher.info.characters = 30;
+    w.grpProcessRowRun = w.grpProcess.add("group");
+      w.grpProcessRowRun.orientation = "row";
+      w.grpProcessRowRun.alignment = ["fill", "top"];
+      w.grpProcessRowRun.alignChildren = ["left", "center"];
+      w.grpProcessRowRun.butProcess = w.grpProcessRowRun.add("button", undefined, "Process");
+      w.grpProcessRowRun.butProcess.preferredSize = [220, 32];
+      w.grpProcessRowRun.butProcess.helpTip = "One-click workflow: transcribe the chosen source and insert subtitles into the active comp. Safe to press multiple times.";
+      var checkCloseAfter = w.grpProcessRowRun.add("checkbox", undefined, "Close after");
+      checkCloseAfter.helpTip = "Close the Foxtitles window/panel after a successful Process run.";
+      w.grpProcessRowRun.butAdvanced = w.grpProcessRowRun.add("button", undefined, "Advanced...");
+      w.grpProcessRowRun.butAdvanced.helpTip = "Show/hide advanced CLI settings (beam, chunking, sentence split, etc.).";
+      w.grpProcessRowRun.butLog = w.grpProcessRowRun.add("button", undefined, "Log");
+      w.grpProcessRowRun.butLog.helpTip = "Show/hide debug log. Use Save log to export and share.";
+      w.grpProcessRowRun.status = w.grpProcessRowRun.add("statictext", undefined, "Ready");
+      w.grpProcessRowRun.status.characters = 22;
+      w.grpProcessRowRun.status.helpTip = "Current Process state.";
+
+    w.grpStyle = w.grpProcess.add("group");
+      w.grpStyle.orientation = "row";
+      w.grpStyle.alignment = ["fill", "top"];
+      w.grpStyle.alignChildren = ["left", "center"];
+      w.grpStyle.add("statictext", undefined, "Style source");
+      var dropStyle = w.grpStyle.add("dropdownlist", undefined, []);
+      dropStyle.alignment = ["fill", "center"];
+      w.grpStyle.butRefresh = w.grpStyle.add("button", undefined, "Refresh");
+      w.grpStyle.helpTip = "Text layer used as style/template for generated subtitles.";
 
     w.grpAdvanced = w.grpProcess.add("panel", undefined, "Advanced (CLI)");
       w.grpAdvanced.orientation = "column";
+      w.grpAdvanced.alignment = ["fill", "top"];
       w.grpAdvanced.alignChildren = "fill";
       w.grpAdvanced.visible = false;
+      w.grpAdvanced.spacing = 6;
+      w.grpAdvanced.margins = 10;
 
       w.grpAdvModel = w.grpAdvanced.add("group");
         w.grpAdvModel.orientation = "row";
@@ -393,6 +665,24 @@ var w = (this instanceof Panel) ? this : new Window('palette {text: "🦊 ' + sc
         editCliLocalAttnCtx.characters = 6;
         editCliLocalAttnCtx.helpTip = "Local attention context size. Bigger uses more memory.";
 
+    w.grpLog = w.add("panel", undefined, "Debug log");
+      w.grpLog.orientation = "column";
+      w.grpLog.alignment = ["fill", "top"];
+      w.grpLog.alignChildren = "fill";
+      w.grpLog.spacing = 6;
+      w.grpLog.margins = 10;
+      w.grpLogControls = w.grpLog.add("group");
+        w.grpLogControls.orientation = "row";
+        w.grpLogControls.alignment = ["fill", "top"];
+        w.grpLogControls.alignChildren = ["left", "center"];
+        w.grpLogControls.butSave = w.grpLogControls.add("button", undefined, "Save log");
+        w.grpLogControls.butSave.helpTip = "Save current debug log to a text file under Documents/Foxtitles/Logs.";
+        w.grpLogControls.butClear = w.grpLogControls.add("button", undefined, "Clear");
+        w.grpLogControls.butClear.helpTip = "Clear the current debug log in the panel.";
+      var editDebugLog = w.grpLog.add("edittext", undefined, "", {multiline: true, scrolling: true});
+      editDebugLog.preferredSize = [760, 180];
+      editDebugLog.alignment = ["fill", "top"];
+
   w.grpLauncher = w.add("group");
     w.grpLauncher.orientation = "row";
     w.grpLauncher.butRun = w.grpLauncher.add("button", undefined, "Run Foxtitles");
@@ -403,11 +693,6 @@ var w = (this instanceof Panel) ? this : new Window('palette {text: "🦊 ' + sc
     w.grpWorkflow.butEdit = w.grpWorkflow.add("button", undefined, "Edit");
     w.grpWorkflow.butBuild = w.grpWorkflow.add("button", undefined, "Build");
     w.grpWorkflow.butStyle = w.grpWorkflow.add("button", undefined, "Apply Style");
-  w.grpStyle = w.add("group");
-    w.grpStyle.orientation = "row";
-    w.grpStyle.add("statictext", undefined, "Style source");
-    var dropStyle = w.grpStyle.add("dropdownlist", undefined, []);
-    w.grpStyle.butRefresh = w.grpStyle.add("button", undefined, "Refresh");
   w.grpAlign = w.add("group");
     w.grpAlign.orientation = "column";
     w.grpAlign.add("statictext", undefined, "Alignment", {characters: 20, justify: "right"});
@@ -448,21 +733,40 @@ var w = (this instanceof Panel) ? this : new Window('palette {text: "🦊 ' + sc
   readSettings();
   autoDetectLauncherPath();
   w.grpProcessRowLauncher.info.text = launcherPath ? File(launcherPath).displayName : "Not set";
-  // Designers only: keep the UI minimal. Older controls remain available in code, but hidden.
-  w.grpLauncher.visible = false;
-  w.grpWorkflow.visible = false;
-  w.grpAlign.visible = false;
-  w.sep1.visible = false;
-  w.grpRounding.visible = false;
-  w.sep2.visible = false;
-  w.sep2a.visible = false;
-  w.grpTemplateKeys.visible = false;
-  w.sep2b.visible = false;
-  w.grpExtend.visible = false;
-  w.sep3.visible = false;
-  w.grpWarnExtend.visible = false;
-  w.grpButtons.visible = false;
-  try { w.grpButtons.butGo.visible = false; } catch (e0) {}
+  // Designers only: keep the UI minimal. Collapse legacy controls so they don't consume layout space.
+  collapseControl(w.grpLauncher);
+  collapseControl(w.grpWorkflow);
+  collapseControl(w.grpAlign);
+  collapseControl(w.sep1);
+  collapseControl(w.grpRounding);
+  collapseControl(w.sep2);
+  collapseControl(w.grpLayerMode);
+  collapseControl(w.sep2a);
+  collapseControl(w.grpTemplateKeys);
+  collapseControl(w.sep2b);
+  collapseControl(w.grpExtend);
+  collapseControl(w.sepFit);
+  collapseControl(w.grpFit);
+  collapseControl(w.sep3);
+  collapseControl(w.grpWarnExtend);
+  collapseControl(w.grpButtons);
+  try { collapseControl(w.grpButtons.butGo); } catch (e0) {}
+  // Start with advanced collapsed; it can be expanded on demand.
+  setControlVisible(w.grpAdvanced, false);
+  setDebugLogBox(editDebugLog);
+  setControlVisible(w.grpLog, false);
+  appendDebugLog("Foxtitles panel initialized.");
+  appendDebugLog("Version: " + scriptVer + " | Build: " + SCRIPT_BUILD_MARKER);
+  if (!fitMeasurementAvailable) {
+    appendDebugLog("Measurement fitting is OFF (compatibility mode). Using heuristic fit.");
+  }
+  setProcessBusyState(false, "Ready");
+  try {
+    dropSource.minimumSize = [420, 24];
+    w.grpProcessRowRun.butProcess.minimumSize = [240, 30];
+    w.grpProcessRowLauncher.info.characters = 18;
+    dropStyle.minimumSize = [220, 24];
+  } catch (e1) {}
   if (w instanceof Window) {
       w.show();
   } else {
@@ -481,13 +785,32 @@ w.grpProcessRowSource.butSourceRefresh.onClick = function () { safeCall("Refresh
 w.grpProcessRowSource.butChooseFile.onClick = function () { safeCall("Choose Source File", chooseManualSourceFile); };
 w.grpProcessRowSource.butClearFile.onClick = function () { safeCall("Clear Source File", clearManualSourceFile); };
 w.grpProcessRowLauncher.butChooseLauncher.onClick = function () { safeCall("Choose Foxtitles.app", chooseLauncherPath); };
-w.grpProcessRowRun.butProcess.onClick = function () { safeCall("Process", processAndInsert); };
+w.grpProcessRowRun.butProcess.onClick = function () { safeCall("Process", runProcessWithBusy); };
 w.grpProcessRowRun.butAdvanced.onClick = function () {
-  w.grpAdvanced.visible = !w.grpAdvanced.visible;
+  setControlVisible(w.grpAdvanced, !w.grpAdvanced.visible);
   if (w instanceof Window) {
     w.layout.layout(true);
   } else {
     w.layout.layout(true);
+  }
+};
+w.grpProcessRowRun.butLog.onClick = function () {
+  setControlVisible(w.grpLog, !w.grpLog.visible);
+  if (w instanceof Window) {
+    w.layout.layout(true);
+  } else {
+    w.layout.layout(true);
+  }
+};
+w.grpLogControls.butClear.onClick = function () {
+  clearDebugLog();
+  appendDebugLog("Log cleared.");
+};
+w.grpLogControls.butSave.onClick = function () {
+  var f = saveDebugLogToFile();
+  if (f) {
+    appendDebugLog("Log saved to: " + f.fsName);
+    alert("Log saved:\n" + f.fsName);
   }
 };
 
@@ -815,6 +1138,84 @@ function parseFloatOrDefault(value, def) {
   return (isNaN(n) ? def : n);
 }
 
+function nowEpochSeconds() {
+  return (new Date().getTime() / 1000);
+}
+
+function parseCliJsonFromOutput(outputText) {
+  var text = String(outputText || "");
+  if (!text) return null;
+  var lines = text.split(/\r?\n/);
+  for (var i = lines.length - 1; i >= 0; i--) {
+    var line = stripWhitespace(lines[i]);
+    if (!line) continue;
+    if (line.charAt(0) != "{") continue;
+    try {
+      if (typeof JSON !== "undefined" && JSON.parse) {
+        return JSON.parse(line);
+      }
+      return eval("(" + line + ")");
+    } catch (e0) {}
+  }
+  return null;
+}
+
+function fileMtimeEpochSeconds(fileObj) {
+  try {
+    var d = fileObj.modified;
+    if (d && d.getTime) {
+      return d.getTime() / 1000;
+    }
+  } catch (e0) {}
+  return 0;
+}
+
+function resolveLatestSrtAfterCli(processStartEpoch) {
+  var candidates = [];
+  if (lastCliResult && lastCliResult.outputs && lastCliResult.outputs.srt) {
+    candidates.push(File(lastCliResult.outputs.srt));
+  }
+  var handoffSrt = readLatestSrtFromHandoff();
+  if (handoffSrt) {
+    var already = false;
+    for (var i = 0; i < candidates.length; i++) {
+      try {
+        if (candidates[i].fsName == handoffSrt.fsName) {
+          already = true;
+          break;
+        }
+      } catch (e0) {}
+    }
+    if (!already) {
+      candidates.push(handoffSrt);
+    }
+  }
+
+  var freshest = null;
+  var freshestMtime = -1;
+  for (var c = 0; c < candidates.length; c++) {
+    var f = candidates[c];
+    if (!f || !f.exists) continue;
+    var mt = fileMtimeEpochSeconds(f);
+    appendDebugLog("SRT candidate: " + f.fsName + " | mtime=" + mt);
+    if (mt > freshestMtime) {
+      freshest = f;
+      freshestMtime = mt;
+    }
+  }
+  if (!freshest) {
+    return null;
+  }
+
+  // Freshness gate: avoid stale handoff/SRT from previous runs.
+  // Allow small clock granularity slack.
+  if (freshestMtime > 0 && freshestMtime + 1 < processStartEpoch) {
+    appendDebugLog("SRT rejected as stale for current run (mtime=" + freshestMtime + ", processStart=" + processStartEpoch + ").");
+    return null;
+  }
+  return freshest;
+}
+
 function buildCliArgsFromUI() {
   var args = "";
 
@@ -860,19 +1261,25 @@ function buildCliArgsFromUI() {
 }
 
 function runSubtitlerCli(inputPath, outputDir) {
+  appendDebugLog("CLI requested.");
+  lastCliResult = null;
   if (!launcherPath || !File(launcherPath).exists) {
     chooseLauncherPath();
   }
   if (!launcherPath || !File(launcherPath).exists) {
+    appendDebugLog("CLI aborted: launcher is not set.");
     alert("Foxtitles.app is not set.");
     return false;
   }
+  appendDebugLog("Launcher: " + launcherPath);
 
   var execPath = resolveSubtitlerCliExec(launcherPath);
   if (!execPath) {
+    appendDebugLog("CLI aborted: executable not found in bundle.");
     alert("Could not find Foxtitles executable inside:\n" + launcherPath);
     return false;
   }
+  appendDebugLog("Executable: " + execPath);
 
   var extraArgs = buildCliArgsFromUI();
   var cmd = "";
@@ -882,9 +1289,54 @@ function runSubtitlerCli(inputPath, outputDir) {
     cmd = shQuote(execPath) + " --cli --input " + shQuote(inputPath) + " --output-dir " + shQuote(outputDir) + " --output-format srt" + extraArgs;
   }
 
+  appendDebugLog("CLI command: " + shortText(cmd, 2000));
   // Use bash -lc to keep quoting stable and inherit a reasonable PATH.
-  var wrapper = "bash -lc " + shQuote(cmd);
-  system.callSystem(wrapper);
+  var wrappedCmd = cmd + " ; printf \"\\n__FOXTITLES_EXIT_CODE__:%s\\n\" \"$?\"";
+  var wrapper = "bash -lc " + shQuote(wrappedCmd);
+  var output = "";
+  var startedMs = new Date().getTime();
+  try {
+    output = system.callSystem(wrapper);
+  } catch (e0) {
+    appendDebugLog("CLI launch failed: " + describeError(e0));
+    alert("Failed to launch Foxtitles CLI.\n" + normalizeLogValue(e0));
+    return false;
+  }
+  var elapsedMs = new Date().getTime() - startedMs;
+  appendDebugLog("CLI elapsed: " + elapsedMs + " ms");
+
+  var exitCode = null;
+  var marker = "__FOXTITLES_EXIT_CODE__:";
+  var markerIndex = output.lastIndexOf(marker);
+  if (markerIndex >= 0) {
+    var codeText = stripWhitespace(output.substring(markerIndex + marker.length));
+    var parsed = parseInt(codeText, 10);
+    if (!isNaN(parsed)) {
+      exitCode = parsed;
+    }
+    output = output.substring(0, markerIndex);
+  }
+
+  var trimmedOutput = stripWhitespace(output);
+  if (trimmedOutput) {
+    appendDebugLog("CLI output: " + shortText(trimmedOutput, 3000));
+  }
+  var parsedJson = parseCliJsonFromOutput(trimmedOutput);
+  if (parsedJson && parsedJson.ok) {
+    lastCliResult = parsedJson;
+    try {
+      if (parsedJson.outputs && parsedJson.outputs.srt) {
+        appendDebugLog("CLI JSON SRT: " + parsedJson.outputs.srt);
+      }
+    } catch (eJson0) {}
+  } else {
+    appendDebugLog("CLI JSON not found in output.");
+  }
+  appendDebugLog("CLI exit code: " + (exitCode === null ? "unknown" : String(exitCode)));
+  if (exitCode !== null && exitCode !== 0) {
+    alert("Foxtitles CLI failed (exit code " + exitCode + ").\nOpen Log and share it.");
+    return false;
+  }
   return true;
 }
 
@@ -952,48 +1404,87 @@ function ensureOutputDir() {
 }
 
 function processAndInsert() {
+  appendDebugLog("Process requested.");
+  var processStartEpoch = nowEpochSeconds();
+  setProcessStatus("Preparing...");
   var comp = getActiveComp();
   if (!comp) {
-    return;
+    appendDebugLog("Process aborted: no active comp.");
+    setProcessStatus("No comp selected");
+    return false;
   }
+  appendDebugLog("Comp: " + comp.name + " (" + comp.width + "x" + comp.height + " @" + comp.frameRate + "fps)");
   refreshSourceDropdown();
   if (!isCompStartAtZero(comp)) {
+    appendDebugLog("Warning: comp start time is not zero (" + comp.displayStartTime + ").");
     alert("Comp start time is not 0:00.\nSubtitles may be offset.\n(Recommendation: set comp start to 0.)");
   }
 
   refreshStyleDropdown();
   var templateLayer = getStyleLayer();
   if (!templateLayer) {
+    appendDebugLog("Process aborted: no style layer available.");
+    setProcessStatus("Select style layer");
     alert("Select a text layer to use as style source.");
-    return;
+    return false;
   }
+  appendDebugLog("Style layer: " + templateLayer.name);
+  appendDebugLog("Insert mode: " + (layerMode == 0 ? "single layer" : "separate layers") + " | Fit mode: " + fitMode);
 
   var src = getSourceFileAndOffset();
   if (!src) {
-    return;
+    appendDebugLog("Process aborted: source path not resolved.");
+    setProcessStatus("Source not found");
+    return false;
   }
+  appendDebugLog("Source: " + src.path + " | Offset: " + src.offset + "s");
 
   var outDir = ensureOutputDir();
+  appendDebugLog("Output dir: " + outDir);
+  setProcessStatus("Transcribing...");
   if (!runSubtitlerCli(src.path, outDir)) {
-    return;
+    appendDebugLog("Process stopped: CLI step failed.");
+    setProcessStatus("CLI failed");
+    return false;
   }
 
-  var latestSrt = readLatestSrtFromHandoff();
+  setProcessStatus("Loading transcript...");
+  var latestSrt = resolveLatestSrtAfterCli(processStartEpoch);
   if (!latestSrt) {
-    alert("Transcription finished but no SRT was found.\nCheck Foxtitles.app and permissions.");
-    return;
+    appendDebugLog("Process stopped: no fresh SRT found for this run.");
+    setProcessStatus("No fresh SRT");
+    alert("Transcription finished but no fresh SRT was found for this run.\nOpen Log and share it.");
+    return false;
   }
+  appendDebugLog("Latest SRT: " + latestSrt.fsName);
 
   if (!parseSubtitlesFromFile(latestSrt)) {
-    return;
+    appendDebugLog("Process stopped: failed parsing SRT.");
+    setProcessStatus("SRT parse failed");
+    return false;
   }
+  appendDebugLog("Parsed subtitles: " + subsTotal);
   applyTimeOffsetToSubtitles(src.offset);
+  if (src.offset) {
+    appendDebugLog("Applied subtitle time offset: " + src.offset + "s");
+  }
 
-  buildFromSubtitles(templateLayer);
+  setProcessStatus("Building subtitles...");
+  var buildOk = buildFromSubtitles(templateLayer);
+  if (buildOk) {
+    appendDebugLog("Build completed.");
+    setProcessStatus("Done");
+  } else {
+    appendDebugLog("Build ended with errors.");
+    setProcessStatus("Build failed");
+    return false;
+  }
 
   if (closeAfterProcess && (w instanceof Window)) {
+    appendDebugLog("Closing panel (Close after enabled).");
     try { w.close(); } catch (e0) {}
   }
+  return true;
 }
 
 function runSubtitler() {
@@ -1073,7 +1564,9 @@ function parseSubtitlesFromFile(fileObj) {
   subsTotal = 0;
 
   SRTFile = fileObj;
+  appendDebugLog("Parsing subtitles from: " + SRTFile.fsName);
   if (!SRTFile.open("r")) {
+    appendDebugLog("Parse failed: unable to open file.");
     alert("Unable to open file.", "Error", true);
     return false;
   }
@@ -1086,20 +1579,26 @@ function parseSubtitlesFromFile(fileObj) {
   } while ((allSubtitles[subsTotal - 1][5]) && !(allSubtitles[subsTotal - 1][6]));
 
   SRTFile.close();
+  appendDebugLog("Parse complete: " + subsTotal + " subtitle entries.");
   return true;
 }
 
 function buildFromSubtitles(templateLayer) {
   var measureLayer = null;
+  var success = false;
   app.beginUndoGroup(scriptName);
   try {
+    appendDebugLog("Build start. Template layer: " + templateLayer.name);
     removeGeneratedLayers();
 
     fps = templateLayer.containingComp.frameRate;
+    appendDebugLog("Build fps: " + fps);
     // Hidden measurement layer used for text fitting (keeps the build layers clean and fast).
     measureLayer = createMeasureLayer(templateLayer);
+    appendDebugLog("Measurement layer created.");
 
     if (layerMode == 0) {
+      appendDebugLog("Build mode: single layer.");
       newSubLayer = duplicateAndResetLayer(templateLayer, SRTFileName);
       addSubtitlesToLayer(allSubtitles, newSubLayer, templateLayer, measureLayer);
       newSubLayer.enabled = true;
@@ -1112,18 +1611,24 @@ function buildFromSubtitles(templateLayer) {
         setCompEnd(newSubLayer);
       }
     } else {
+      appendDebugLog("Build mode: separate layers.");
       generatedLayers = createSeparateLayers(allSubtitles, templateLayer, measureLayer);
       templateLayer.enabled = false;
       templateLayer.selected = false;
     }
+    appendDebugLog("Build generated layers: " + generatedLayers.length);
+    success = true;
   } catch (err) {
+    appendDebugLog("Build failed: " + describeError(err));
     alertError("Build", err);
   } finally {
     if (measureLayer) {
       try { measureLayer.remove(); } catch (e) {}
     }
+    appendDebugLog("Build cleanup complete.");
     try { app.endUndoGroup(); } catch (e2) {}
   }
+  return success;
 }
 
 function addMarkersForSubtitles(layer, subtitles) {
@@ -1475,6 +1980,115 @@ function copyTextDocument(srcDoc) {
   return d;
 }
 
+function makeTextDocumentFromLike(docLike, fallbackDoc) {
+  var text = "";
+  try {
+    if (docLike && docLike.text !== undefined) {
+      text = String(docLike.text);
+    } else if (fallbackDoc && fallbackDoc.text !== undefined) {
+      text = String(fallbackDoc.text);
+    }
+  } catch (e0) {}
+  var out = new TextDocument(text);
+  var src = docLike || fallbackDoc;
+  if (!src) {
+    return out;
+  }
+  var props = [
+    "font",
+    "fontSize",
+    "leading",
+    "autoLeading",
+    "tracking",
+    "fillColor",
+    "applyFill",
+    "strokeColor",
+    "strokeWidth",
+    "applyStroke",
+    "strokeOverFill",
+    "justification",
+    "baselineShift",
+    "fauxBold",
+    "fauxItalic",
+    "allCaps",
+    "smallCaps",
+    "tsume"
+  ];
+  for (var i = 0; i < props.length; i++) {
+    var p = props[i];
+    try {
+      if (src[p] !== undefined) {
+        out[p] = src[p];
+      }
+    } catch (e2) {}
+  }
+  return out;
+}
+
+function setTextValueSafe(sourceTextProp, docLike) {
+  var baseDoc = null;
+  try { baseDoc = sourceTextProp.value; } catch (eBase) {}
+  // Primary path: fresh TextDocument payload.
+  try {
+    sourceTextProp.setValue(makeTextDocumentFromLike(docLike, baseDoc));
+    return;
+  } catch (e0) {}
+  // Fallback: minimal TextDocument with text only.
+  var fallbackText = "";
+  try { fallbackText = (docLike && docLike.text !== undefined) ? String(docLike.text) : ""; } catch (e1) {}
+  var fallback = new TextDocument(fallbackText);
+  try {
+    if (docLike && docLike.fontSize !== undefined) {
+      fallback.fontSize = docLike.fontSize;
+    }
+  } catch (e2) {}
+  try {
+    sourceTextProp.setValue(fallback);
+  } catch (e3) {
+    throw new Error("setTextValueSafe failed: " + e3.toString());
+  }
+}
+
+function setTextValueAtTimeSafe(sourceTextProp, time, docLike) {
+  var baseDoc = null;
+  try { baseDoc = sourceTextProp.value; } catch (eBase) {}
+  // Primary path: fresh TextDocument payload.
+  try {
+    sourceTextProp.setValueAtTime(time, makeTextDocumentFromLike(docLike, baseDoc));
+    return;
+  } catch (e0) {}
+  // Fallback: minimal TextDocument with text only.
+  var fallbackText = "";
+  try { fallbackText = (docLike && docLike.text !== undefined) ? String(docLike.text) : ""; } catch (e1) {}
+  var fallback = new TextDocument(fallbackText);
+  try {
+    if (docLike && docLike.fontSize !== undefined) {
+      fallback.fontSize = docLike.fontSize;
+    }
+  } catch (e2) {}
+  try {
+    sourceTextProp.setValueAtTime(time, fallback);
+  } catch (e3) {
+    throw new Error("setTextValueAtTimeSafe failed at " + time + "s: " + e3.toString());
+  }
+}
+
+function findKeyIndexAtTime(prop, time) {
+  var target = fixAEMath(time);
+  for (var i = 1; i <= prop.numKeys; i++) {
+    if (fixAEMath(prop.keyTime(i)) == target) {
+      return i;
+    }
+  }
+  return 0;
+}
+
+function setOrReplaceTextKey(sourceTextProp, time, docLike) {
+  // Some AE builds are unreliable with setValueAtKey for Source Text.
+  // setValueAtTime updates existing keys when present and is more stable.
+  setTextValueAtTimeSafe(sourceTextProp, time, docLike);
+}
+
 function normalizeSubtitleText(text) {
   // Keep it predictable for wrapping: collapse CRs, but keep explicit newlines as spaces.
   var t = String(text || "");
@@ -1490,7 +2104,7 @@ function textToOneWordPerLine(text) {
   return t.split(/\s+/).join("\n");
 }
 
-function wrapTextToWidth(measureLayer, baseDoc, time, text, maxWidth, maxLines) {
+function wrapTextToWidth(measureLayer, measureSourceText, baseDoc, time, text, maxWidth, maxLines) {
   var words = text ? text.split(/\s+/) : [];
   var lines = [];
   var current = "";
@@ -1501,7 +2115,7 @@ function wrapTextToWidth(measureLayer, baseDoc, time, text, maxWidth, maxLines) 
     var candidateText = (lines.length > 0 ? (lines.join("\n") + "\n") : "") + candidate;
     var doc = copyTextDocument(baseDoc);
     doc.text = candidateText;
-    measureLayer.property("ADBE Text Properties").property("ADBE Text Document").setValue(doc);
+    setTextValueSafe(measureSourceText, doc);
     var rect = measureTextRect(measureLayer, time);
     if (rect.width <= maxWidth || current === "") {
       current = candidate;
@@ -1521,6 +2135,76 @@ function wrapTextToWidth(measureLayer, baseDoc, time, text, maxWidth, maxLines) 
   return { ok: true, text: out, numLines: lines.length };
 }
 
+function wrapTextByCharBudget(text, maxChars, maxLines) {
+  var words = text ? text.split(/\s+/) : [];
+  var lines = [];
+  var current = "";
+  for (var i = 0; i < words.length; i++) {
+    var w = words[i];
+    if (!w) continue;
+    var candidate = (current === "") ? w : (current + " " + w);
+    if (candidate.length <= maxChars || current === "") {
+      current = candidate;
+    } else {
+      lines.push(current);
+      if (lines.length >= maxLines) {
+        return { ok: false, text: "", numLines: lines.length + 1 };
+      }
+      current = w;
+    }
+  }
+  if (current !== "") {
+    lines.push(current);
+  }
+  return { ok: true, text: lines.join("\n"), numLines: lines.length };
+}
+
+function fitSubtitleTextHeuristic(baseDoc, text, baseFontSize, baseLeading, baseAutoLeading, maxWidth, maxHeight, alignFactor) {
+  var maxLines = FIT_PREFERRED_MAX_LINES;
+  while (maxLines <= FIT_HARD_MAX_LINES) {
+    for (var fontSize = baseFontSize; fontSize >= FIT_MIN_FONT_SIZE; fontSize--) {
+      var avgCharWidth = Math.max(4, fontSize * 0.52);
+      var maxChars = Math.max(6, Math.floor(maxWidth / avgCharWidth));
+      var wrapped = wrapTextByCharBudget(text, maxChars, maxLines);
+      if (!wrapped.ok) {
+        continue;
+      }
+      var candidate = {
+        text: wrapped.text,
+        fontSize: fontSize,
+        autoLeading: baseAutoLeading,
+        leading: (baseAutoLeading ? 0 : ((baseLeading && baseLeading > 0) ? (baseLeading * (fontSize / baseFontSize)) : 0))
+      };
+      var lineHeight = computeLineHeight(candidate);
+      var estHeight = wrapped.numLines * lineHeight;
+      if (estHeight <= maxHeight) {
+        return {
+          doc: candidate,
+          numLines: wrapped.numLines,
+          anchorY: Math.max(0, (wrapped.numLines - 1) * lineHeight * alignFactor),
+          lineHeight: lineHeight
+        };
+      }
+    }
+    maxLines += 1;
+  }
+
+  var fallbackDoc = {
+    text: text,
+    fontSize: Math.max(FIT_MIN_FONT_SIZE, baseFontSize),
+    autoLeading: baseAutoLeading,
+    leading: (baseAutoLeading ? 0 : ((baseLeading && baseLeading > 0) ? baseLeading : 0))
+  };
+  var fallbackLH = computeLineHeight(fallbackDoc);
+  var fallbackLines = countLines(fallbackDoc.text);
+  return {
+    doc: fallbackDoc,
+    numLines: fallbackLines,
+    anchorY: Math.max(0, (fallbackLines - 1) * fallbackLH * alignFactor),
+    lineHeight: fallbackLH
+  };
+}
+
 function fitSubtitleText(templateLayer, measureLayer, time, rawText) {
   var comp = templateLayer.containingComp;
   // Most subtitle style layers are static; measure at comp start to avoid in/out edge cases.
@@ -1534,6 +2218,7 @@ function fitSubtitleText(templateLayer, measureLayer, time, rawText) {
   var baseLeading = baseDoc.leading;
   var baseAutoLeading = baseDoc.autoLeading;
   var alignFactor = dropAlign.selection.index / 2;
+  appendDebugLog("fit-text start: baseFontSize=" + baseFontSize + ", autoLeading=" + baseAutoLeading);
 
   var text = rawText;
   if (fitMode == 2) {
@@ -1554,57 +2239,57 @@ function fitSubtitleText(templateLayer, measureLayer, time, rawText) {
     };
   }
 
-  var maxLines = FIT_PREFERRED_MAX_LINES;
-  var fontSize = baseFontSize;
-  var best = null;
+  if (fitMeasurementAvailable) {
+    try {
+      var measureSourceText = measureLayer.property("ADBE Text Properties").property("ADBE Text Document");
+      var maxLines = FIT_PREFERRED_MAX_LINES;
+      var fontSize = baseFontSize;
+      while (maxLines <= FIT_HARD_MAX_LINES) {
+        fontSize = baseFontSize;
+        while (fontSize >= FIT_MIN_FONT_SIZE) {
+          var doc = copyTextDocument(baseDoc);
+          doc.fontSize = fontSize;
+          try {
+            doc.autoLeading = baseAutoLeading;
+          } catch (e0) {}
+          if (!baseAutoLeading) {
+            try {
+              doc.leading = (baseLeading && baseLeading > 0) ? (baseLeading * (fontSize / baseFontSize)) : doc.leading;
+            } catch (e1) {}
+          }
 
-  while (maxLines <= FIT_HARD_MAX_LINES) {
-    fontSize = baseFontSize;
-    while (fontSize >= FIT_MIN_FONT_SIZE) {
-      var doc = copyTextDocument(baseDoc);
-      doc.fontSize = fontSize;
-      try {
-        doc.autoLeading = baseAutoLeading;
-      } catch (e0) {}
-      if (!baseAutoLeading) {
-        try {
-          doc.leading = (baseLeading && baseLeading > 0) ? (baseLeading * (fontSize / baseFontSize)) : doc.leading;
-        } catch (e1) {}
+          // Wrap to width (greedy), then validate width/height using AE's renderer.
+          var wrapped = wrapTextToWidth(measureLayer, measureSourceText, doc, t, text, maxWidth, maxLines);
+          if (!wrapped.ok) {
+            fontSize -= 1;
+            continue;
+          }
+          doc.text = wrapped.text;
+          setTextValueSafe(measureSourceText, doc);
+          var rect = measureTextRect(measureLayer, t);
+
+          if (rect.width <= maxWidth && rect.height <= maxHeight) {
+            var lineHeight = computeLineHeight(doc);
+            return {
+              doc: doc,
+              numLines: wrapped.numLines,
+              anchorY: Math.max(0, (wrapped.numLines - 1) * lineHeight * alignFactor),
+              lineHeight: lineHeight
+            };
+          }
+
+          fontSize -= 1;
+        }
+        maxLines += 1;
       }
-
-      // Wrap to width (greedy), then validate width/height using AE's renderer.
-      var wrapped = wrapTextToWidth(measureLayer, doc, t, text, maxWidth, maxLines);
-      if (!wrapped.ok) {
-        fontSize -= 1;
-        continue;
-      }
-      doc.text = wrapped.text;
-      measureLayer.property("ADBE Text Properties").property("ADBE Text Document").setValue(doc);
-      var rect = measureTextRect(measureLayer, t);
-
-      if (rect.width <= maxWidth && rect.height <= maxHeight) {
-        var lineHeight = computeLineHeight(doc);
-        best = {
-          doc: doc,
-          numLines: wrapped.numLines,
-          anchorY: Math.max(0, (wrapped.numLines - 1) * lineHeight * alignFactor),
-          lineHeight: lineHeight
-        };
-        return best;
-      }
-
-      fontSize -= 1;
+    } catch (fitErr) {
+      fitMeasurementAvailable = false;
+      appendDebugLog("fit-text measurement disabled for this session after failure: " + describeError(fitErr));
     }
-    maxLines += 1;
   }
 
-  // Fallback: return something usable even if it can't fully fit.
-  var docF = copyTextDocument(baseDoc);
-  docF.text = text;
-  try { docF.fontSize = Math.max(FIT_MIN_FONT_SIZE, baseFontSize); } catch (e2) {}
-  var lh = computeLineHeight(docF);
-  var nl = countLines(docF.text);
-  return { doc: docF, numLines: nl, anchorY: Math.max(0, (nl - 1) * lh * (dropAlign.selection.index / 2)), lineHeight: lh };
+  // Fallback path without measurement-layer writes (robust on AE versions that reject TextDocument writes).
+  return fitSubtitleTextHeuristic(baseDoc, text, baseFontSize, baseLeading, baseAutoLeading, maxWidth, maxHeight, alignFactor);
 }
 
 /*
@@ -1709,54 +2394,68 @@ http://omino.com/pixelblog/2009/08/04/ae-scripting-notes/
 */
 function addSubtitlesToLayer(subtitles, txtLayer, templateLayer, measureLayer) {
   var i = 0;
-  var arrTextTimes = [];
-  var arrText = [];
   var arrAnchorTimes = [0];
   var arrAnchor = [[0, 0]];
   var sourceText = txtLayer.property("ADBE Text Properties").property("ADBE Text Document");
   var anchorPoint = txtLayer.property("ADBE Transform Group").property("ADBE Anchor Point");
   var prevOUT = 0;
   var anchorValue = [0, 0];
+  var stage = "";
   for (i = 0; i < subsTotal; i++) {
     if (!subtitles[i][5]) continue;
-    var roundedIN = roundToNearestFrame(subtitles[i][1], fps);
-    var roundedOUT = roundToNearestFrame(subtitles[i][2], fps);
-    //check for timestamp overlaps
-    if (roundedIN > roundedOUT) {
-      var tmp = roundedOUT;
-      roundedOUT = roundedIN;
-      roundedIN = tmp;
-      addMarker(txtLayer, roundedOUT, "WARNING: Subtitle ends before it starts. In and Out reversed.");
-    }
-    if (roundedIN < prevOUT) {
-      roundedIN = prevOUT;
-      addMarker(txtLayer, roundedIN, "WARNING: Overlap with previous subtitle fixed");
-    }
-    if (roundedOUT < roundedIN) {
-      roundedOUT = roundedIN;
-      addMarker(txtLayer, roundedOUT, "WARNING: Subtitle duration collapsed.");
-    }
+    try {
+      stage = "round-times";
+      var roundedIN = roundToNearestFrame(subtitles[i][1], fps);
+      var roundedOUT = roundToNearestFrame(subtitles[i][2], fps);
+      //check for timestamp overlaps
+      if (roundedIN > roundedOUT) {
+        var tmp = roundedOUT;
+        roundedOUT = roundedIN;
+        roundedIN = tmp;
+        addMarker(txtLayer, roundedOUT, "WARNING: Subtitle ends before it starts. In and Out reversed.");
+      }
+      if (roundedIN < prevOUT) {
+        roundedIN = prevOUT;
+        addMarker(txtLayer, roundedIN, "WARNING: Overlap with previous subtitle fixed");
+      }
+      if (roundedOUT < roundedIN) {
+        roundedOUT = roundedIN;
+        addMarker(txtLayer, roundedOUT, "WARNING: Subtitle duration collapsed.");
+      }
 
-    var fitted = fitSubtitleText(templateLayer, measureLayer, roundedIN, subtitles[i][3]);
-    appendValueAtTime(arrTextTimes, arrText, roundedIN, fitted.doc);
-    var emptyDoc = copyTextDocument(fitted.doc);
-    emptyDoc.text = "";
-    appendValueAtTime(arrTextTimes, arrText, roundedOUT, emptyDoc);
+      stage = "fit-text";
+      var fitted = fitSubtitleText(templateLayer, measureLayer, roundedIN, subtitles[i][3]);
+      stage = "write-text-in";
+      setOrReplaceTextKey(sourceText, roundedIN, fitted.doc);
+      stage = "write-text-out";
+      var emptyDoc = copyTextDocument(fitted.doc);
+      emptyDoc.text = "";
+      setOrReplaceTextKey(sourceText, roundedOUT, emptyDoc);
 
-    anchorValue = [0, fitted.anchorY];
-    var lastAnchorIndex = arrAnchorTimes.length - 1;
-    if (arrAnchorTimes[lastAnchorIndex] == roundedIN) {
-      arrAnchor[lastAnchorIndex] = anchorValue;
-    } else if (arrAnchor[lastAnchorIndex][1] != anchorValue[1]) {
-      arrAnchorTimes.push(roundedIN);
-      arrAnchor.push(anchorValue);
+      stage = "anchor-cache";
+      anchorValue = [0, fitted.anchorY];
+      var lastAnchorIndex = arrAnchorTimes.length - 1;
+      if (arrAnchorTimes[lastAnchorIndex] == roundedIN) {
+        arrAnchor[lastAnchorIndex] = anchorValue;
+      } else if (arrAnchor[lastAnchorIndex][1] != anchorValue[1]) {
+        arrAnchorTimes.push(roundedIN);
+        arrAnchor.push(anchorValue);
+      }
+      prevOUT = roundedOUT;
+    } catch (eSub) {
+      var preview = "";
+      try { preview = shortText(subtitles[i][3], 120); } catch (ePrev) {}
+      throw new Error("Subtitle #" + (i + 1) + " build failed at stage [" + stage + "] (in=" + subtitles[i][1] + ", out=" + subtitles[i][2] + ", text=\"" + preview + "\"): " + eSub.toString());
     }
-    prevOUT = roundedOUT;
   }
-  if (arrTextTimes.length > 0) {
-    sourceText.setValuesAtTimes(arrTextTimes, arrText);
+  // Text keys are written per subtitle (safer across AE versions).
+  try {
+    anchorPoint.setValuesAtTimes(arrAnchorTimes, arrAnchor);
+  } catch (e1) {
+    for (var a = 0; a < arrAnchorTimes.length; a++) {
+      anchorPoint.setValueAtTime(arrAnchorTimes[a], arrAnchor[a]);
+    }
   }
-  anchorPoint.setValuesAtTimes(arrAnchorTimes, arrAnchor);
 }
 
 function addMarker(layer, time, text, duration) {
@@ -1832,11 +2531,13 @@ function createSeparateLayers(subtitles, templateLayer, measureLayer) {
     // Set the text content
     sourceText = newLayer.property("ADBE Text Properties").property("ADBE Text Document");
     var fitted = fitSubtitleText(templateLayer, measureLayer, roundedIN, subtitles[i][3]);
-    sourceText.setValue(fitted.doc);
+    setTextValueSafe(sourceText, fitted.doc);
     
     // Set anchor point based on number of lines
     anchorPoint = newLayer.property("ADBE Transform Group").property("ADBE Anchor Point");
-    anchorPoint.setValue([0, fitted.anchorY]);
+    try {
+      anchorPoint.setValue([0, fitted.anchorY]);
+    } catch (e0) {}
     
     // Enable the layer
     newLayer.enabled = true;
